@@ -1,44 +1,7 @@
-"""
-Adapter algorytmu Criminisi dla aplikacji.
-
-Algorytm NIE jest tu zaimplementowany - importujemy klasę CriminisiInpainting
-z Algorythms_Prototypes/criminisi.py bez żadnych zmian w tamtym pliku.
-Ten moduł tylko:
-  - konwertuje obraz BGR (aplikacja) <-> RGB (prototyp),
-  - pozwala wykonywać algorytm krok po kroku i podglądać stan pośredni
-    (potrzebne do wizualizacji w GUI).
-
-Z prototypu korzystamy z:
-  metod:  __init__(image, mask, patch_size, search_radius), step()
-  pól:    empty, n_unknown, img, unknown, mask0, y0, y1, x0, x1
-Zmiana nazw którejkolwiek z tych rzeczy w prototypie wymaga poprawki tutaj.
-"""
-import importlib.util
-import os
-import sys
-
 import cv2
 import numpy as np
 
-_PROTOTYPES_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Algorythms_Prototypes"
-)
-
-
-def _load_prototype():
-    # Prototyp importuje `from sobel import ...`, więc jego folder musi być w sys.path
-    if _PROTOTYPES_DIR not in sys.path:
-        sys.path.append(_PROTOTYPES_DIR)
-    path = os.path.join(_PROTOTYPES_DIR, "criminisi.py")
-    spec = importlib.util.spec_from_file_location("criminisi_prototype", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_proto = _load_prototype()
-CriminisiInpainting = _proto.CriminisiInpainting
-
+from backend.criminisi import CriminisiInpainting
 
 class CriminisiRunner:
     """
