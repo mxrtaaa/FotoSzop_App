@@ -20,7 +20,7 @@ from PySide6.QtGui import QPixmap, QIcon, QKeySequence, QShortcut
 
 from backend.image_manager import ImageManager
 from frontend.image_canvas import ImageCanvas, SUPPORTED_EXTENSIONS
-from frontend.tools import BrushTool, MagicWandTool, LiveWireTool
+from frontend.tools import BrushTool, MagicWandTool, LiveWireTool, LiveWirePathFinder
 
 OPEN_FILTER = "Images ({});;All files (*)".format(
     " ".join(f"*{ext}" for ext in SUPPORTED_EXTENSIONS)
@@ -161,7 +161,7 @@ class ObjectRemoverWindow(QMainWindow):
         self.tools = {
             "brush": BrushTool(self),
             "wand": MagicWandTool(self),
-            "livewire": LiveWireTool(self),
+            "livewire": LiveWireTool(self, path_finder=LiveWirePathFinder()),
         }
         self.active_tool = self.tools["brush"]
 

@@ -208,13 +208,41 @@ class StraightLinePathFinder:
             return [point]
         return [self.seed, point]
 
+class LiveWirePathFinder:
+    """
+    Adapter algorytmu Live-Wire z backend/live_wire.py (mapa kosztów z gradientu + Dijkstra)
+    na interfejs path_findera używany przez LiveWireTool.
+    """
+
+    def __init__(self, radius: int = 120):
+        self.radius = radius    # zasięg (px) od ostatniego punktu, w którym liczona jest ścieżka
+        self._lw = None
+
+    def set_image(self, image_bgr) -> None:
+        from backend.live_wire import LiveWire   # import leniwy - ładowany przy pierwszym użyciu
+        self._lw = LiveWire(image_bgr, radius=self.radius)
+
+    def set_seed(self, point: tuple[int, int]) -> None:
+        self._lw.set_seed(*point)
+
+    def path_to(self, point: tuple[int, int]) -> list[tuple[int, int]]:
+        if self._lw is None or self._lw.seed is None:
+            return [point]
+        point = tuple(point)
+        path = [tuple(p) for p in self._lw.path_to(*point)]
+        # Kursor dalej niż `radius` od ostatniego punktu: ścieżka kończy się
+        # na brzegu okna Dijkstry, a resztę dociągamy prostą linią
+        if not path or path[-1] != point:
+            path.append(point)
+        return path
 
 class LiveWireTool(SelectionTool):
     name = "Live-Wire"
-    hint = ("Click to add points along the edge.\n"
-            "Close: click the first point, double-click or Enter.\n"
-            "Backspace: remove last point   Esc: cancel\n"
-            "Alt while closing: subtract")
+    hint = ("Click points along the edge - the line follows it.\n"
+        "Keep points less than ~100 px apart.\n"
+        "Close: click the first point, double-click or Enter.\n"
+        "Backspace: remove last point   Esc: cancel\n"
+        "Alt while closing: subtract")
     slider_label = None
     CLOSE_DISTANCE_PX = 10      # odległość (na ekranie) od pierwszego punktu, przy której kontur się zamyka
 
