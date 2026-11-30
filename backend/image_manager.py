@@ -35,6 +35,11 @@ class ImageManager:
             return None
         return self.current_image.shape[:2]
 
+    @property
+    def is_modified(self) -> bool:
+        """Czy obraz różni się od wczytanego oryginału (porównanie referencji - patrz uwaga w __init__)."""
+        return self.has_image and self.current_image is not self.original_image
+
     # --- 1. OPERACJE WEJŚCIA / WYJŚCIA ---
 
     def load_image(self, path: str) -> tuple[int, int]:
@@ -44,7 +49,9 @@ class ImageManager:
         if img_bgr is None:
             raise ValueError(f"Nie udało się zdekodować pliku obrazu: {path}")
 
-        self.original_image = img_bgr.copy()
+        # Oryginał i bieżący obraz to na starcie TA SAMA macierz - nic jej nie modyfikuje
+        # w miejscu, więc kopia jest zbędna, a `is_modified` może porównywać referencje
+        self.original_image = img_bgr
         self.current_image = img_bgr
         self.clear_mask()
         self._undo_stack.clear()
@@ -63,9 +70,9 @@ class ImageManager:
         buffer.tofile(path)
 
     def reset_to_original(self) -> None:
-        """Przywraca obraz do stanu sprzed wszystkich operacji usuwania."""
+        """Przywraca obraz do stanu sprzed wszystkich operacji usuwania (aby dało się to cofnąć, wywołaj wcześniej push_history())."""
         if self.original_image is not None:
-            self.current_image = self.original_image.copy()
+            self.current_image = self.original_image
             self.clear_mask()
 
     # --- HISTORIA (UNDO / REDO) ---
@@ -154,12 +161,35 @@ class ImageManager:
         flags = 4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE
         cv2.floodFill(self.current_image, ff_mask, (int(x), int(y)), 255, diff, diff, flags)
 
-        # Wycięcie marginesów i połączenie z główną maską aplikacji
-        region = ff_mask[1:-1, 1:-1]
+        # Wycięcie marginesów i odcięcie obszarów, do których floodFill "przeciekł" cienkimi mostkami
+        region = self._cut_thin_bridges(ff_mask[1:-1, 1:-1], int(x), int(y))
+
+        # Połączenie z główną maską aplikacji
         if subtract:
             self.mask = cv2.bitwise_and(self.mask, cv2.bitwise_not(region))
         else:
             self.mask = cv2.bitwise_or(self.mask, region)
+
+    def _cut_thin_bridges(self, region: np.ndarray, x: int, y: int) -> np.ndarray:
+        """
+        floodFill wypełnia każdy piksel połączony z punktem startowym, więc potrafi przejść
+        wąską linią o podobnym kolorze (np. szwem między łatami piłki) do zupełnie innych
+        obiektów. Otwarcie morfologiczne usuwa takie wąskie mostki; zostawiamy tylko spójny
+        fragment zawierający kliknięty punkt i przywracamy jego krawędzie zjedzone przez otwarcie.
+        """
+        h, w = region.shape
+        # Rozmiar jądra rośnie z rozdzielczością obrazu (nieparzysty, 3-9 px)
+        k = min(9, max(3, round(min(h, w) / 125) | 1))
+        while k >= 3:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            opened = cv2.morphologyEx(region, cv2.MORPH_OPEN, kernel)
+            _, labels = cv2.connectedComponents(opened, connectivity=4)
+            label = labels[y, x]
+            if label != 0:
+                core = np.where(labels == label, 255, 0).astype(np.uint8)
+                return cv2.bitwise_and(cv2.dilate(core, kernel), region)
+            k -= 2   # kliknięto w wąski fragment - próbujemy mniejszym jądrem
+        return region   # kliknięto w coś bardzo cienkiego (np. samą linię) - zostawiamy wynik floodFill
 
     # --- 3. GŁÓWNE ALGORYTMY ---
 

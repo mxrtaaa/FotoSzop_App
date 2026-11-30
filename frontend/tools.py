@@ -9,7 +9,10 @@ Host musi udostępniać:
     host.image_manager          - instancja ImageManager
     host.canvas                 - instancja ImageCanvas
     host.begin_edit()           - wywoływane PRZED zmianą maski (zapis do historii Undo)
-    host.mask_edited(rect)      - po zmianie maski; rect = (x0, y0, x1, y1) lub None (cała maska)
+    host.mask_edited(rect)      - po zmianie maski; rect = (x0, y0, x1, y1) lub None (cała maska).
+                                  Zmiana z rect jest "szybka" (tylko fragment warstwy) - po jej
+                                  serii narzędzie musi wywołać host.stroke_finished()
+    host.stroke_finished()      - koniec serii szybkich zmian (np. puszczenie pędzla)
 """
 import math
 
@@ -121,7 +124,7 @@ class BrushTool(SelectionTool):
         self._last = pt
 
     def release(self, x, y, modifiers):
-        self._last = None
+        self._finish_stroke()
 
     def hover(self, x, y):
         self._hover = (x, y)
@@ -132,7 +135,12 @@ class BrushTool(SelectionTool):
         self.canvas.update()
 
     def cancel(self):
-        self._last = None
+        self._finish_stroke()
+
+    def _finish_stroke(self):
+        if self._last is not None:
+            self._last = None
+            self.host.stroke_finished()
 
     def paint(self, painter, canvas):
         if self._hover is None:
@@ -151,7 +159,9 @@ class BrushTool(SelectionTool):
 
 class MagicWandTool(SelectionTool):
     name = "Magic Wand"
-    hint = "Click an area of similar color.\nAlt + click: subtract"
+    hint = ("Click an area of similar color.\n"
+            "Click again to add more, Alt + click: subtract\n"
+            "[ / ]: tolerance")
     slider_label = "Tolerance"
     slider_range = (0, 100)
     slider_default = 20

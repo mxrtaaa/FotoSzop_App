@@ -58,6 +58,16 @@ class CriminisiWorker(QThread):
             if self.isInterruptionRequested():
                 self.cancelled.emit()
                 return
+            if runner.remaining > 0:
+                # step() zwraca False także wtedy, gdy algorytm utknął (brak pasującej łatki
+                # źródłowej) - wtedy w obrazie zostałyby czarne, niewypełnione piksele
+                self.failed.emit(
+                    f"Could not fill {runner.remaining:,} of {runner.total:,} px - "
+                    "no matching source patch was found.\n\n"
+                    "Try a smaller selection or leave more background around the object."
+                    .replace(",", " ")
+                )
+                return
             self.succeeded.emit(runner.result_bgr())
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")

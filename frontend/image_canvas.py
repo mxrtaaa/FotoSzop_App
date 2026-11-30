@@ -1,9 +1,10 @@
 import math
 import os
 
+import cv2
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QPointF, QRectF
-from PySide6.QtGui import QPainter, QImage, QPixmap, QColor, QPen
+from PySide6.QtGui import QPainter, QImage, QPixmap, QColor, QPen, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 SUPPORTED_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
@@ -45,6 +46,9 @@ class ImageCanvas(QWidget):
     PLACEHOLDER = QColor("#666666")
     BORDER = QColor("#333333")
     OVERLAY_PIXEL = _premultiplied_rgba(OVERLAY_COLOR, OVERLAY_ALPHA)
+    # Obrys zaznaczenia: ciemna i jasna linia - widoczny na każdym tle
+    OUTLINE_DARK = QColor(0, 0, 0, 180)
+    OUTLINE_LIGHT = QColor(255, 255, 255, 230)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -53,7 +57,13 @@ class ImageCanvas(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(200, 200)
 
-        self.placeholder_text = "NO IMAGE\n\nChoose a file or drop an image here"
+        self.placeholder_text = (
+            "No image\n\n"
+            "Choose a file or drop an image here\n\n\n"
+            "Mouse wheel: zoom      Space + drag or middle button: pan\n"
+            "Ctrl+0: fit to window      Ctrl+1: 100%\n"
+            "Hold \\: compare with the original      H: show / hide selection fill"
+        )
 
         # Warstwa obrazu
         self._pixmap: QPixmap | None = None
@@ -63,6 +73,13 @@ class ImageCanvas(QWidget):
         self._mask_rgba: np.ndarray | None = None
         self._mask_qimage: QImage | None = None
         self._mask_visible = False
+        self._fill_visible = True       # półprzezroczyste wypełnienie zaznaczenia (przełączane klawiszem H)
+
+        # Obrys zaznaczenia we współrzędnych OBRAZU (rysowany niezależnie od zoomu)
+        self._outline_path: QPainterPath | None = None
+        self._outline_stale = False     # True w trakcie malowania - obrys przeliczany po puszczeniu pędzla
+
+        self._badge: str | None = None  # etykieta w rogu płótna (np. "Original" przy porównaniu)
 
         # Widok
         self._zoom = 1.0
@@ -122,6 +139,8 @@ class ImageCanvas(QWidget):
             self._mask_rgba = None
             self._mask_qimage = None
             self._mask_visible = False
+            self._outline_path = None
+            self._outline_stale = False
             self.update()
             return
 
@@ -129,9 +148,13 @@ class ImageCanvas(QWidget):
         if self._mask_rgba is None or self._mask_rgba.shape[:2] != (h, w):
             self._mask_rgba = np.zeros((h, w, 4), dtype=np.uint8)
         self._fill_overlay(mask, 0, 0, w, h)
+        self.refresh_outline(mask)
 
     def update_mask_region(self, mask: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> None:
-        """Aktualizuje tylko prostokąt [x0:x1, y0:y1] warstwy zaznaczenia (szybkie przy malowaniu pędzlem)."""
+        """
+        Aktualizuje tylko prostokąt [x0:x1, y0:y1] warstwy zaznaczenia (szybkie przy malowaniu pędzlem).
+        Nie przelicza obrysu - po zakończeniu malowania trzeba wywołać refresh_outline().
+        """
         h, w = mask.shape[:2]
         if self._mask_rgba is None or self._mask_rgba.shape[:2] != (h, w):
             self.set_mask(mask)
@@ -140,18 +163,52 @@ class ImageCanvas(QWidget):
         x1, y1 = min(w, int(x1)), min(h, int(y1))
         if x0 >= x1 or y0 >= y1:
             return
-        self._fill_overlay(mask, x0, y0, x1, y1)
+        if self._fill_overlay(mask, x0, y0, x1, y1):
+            self._mask_visible = True
+        self._outline_stale = True
 
-    def _fill_overlay(self, mask: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> None:
+    def refresh_outline(self, mask: np.ndarray | None) -> None:
+        """Przelicza obrys zaznaczenia z całej maski (kosztowne dla dużych obrazów - nie przy każdym ruchu myszy)."""
+        self._outline_path = None
+        self._outline_stale = False
+        contours = ()
+        if mask is not None:
+            contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        self._mask_visible = len(contours) > 0
+        if contours:
+            path = QPainterPath()
+            for contour in contours:
+                # +0.5: kontur przechodzi przez środki pikseli brzegowych
+                points = (contour.reshape(-1, 2) + 0.5).tolist()
+                path.addPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+                path.closeSubpath()
+            self._outline_path = path
+        self.update()
+
+    def _fill_overlay(self, mask: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> bool:
+        """Przerysowuje fragment warstwy zaznaczenia. Zwraca True, jeśli fragment zawiera zaznaczenie."""
         region = self._mask_rgba[y0:y1, x0:x1]
         region[:] = 0
-        region[mask[y0:y1, x0:x1] > 0] = self.OVERLAY_PIXEL
+        selected = mask[y0:y1, x0:x1] > 0
+        region[selected] = self.OVERLAY_PIXEL
 
-        self._mask_visible = bool(np.any(mask))
         h, w = self._mask_rgba.shape[:2]
         # Lekki wrapper (bez kopiowania) - bufor numpy trzymamy w self._mask_rgba
         self._mask_qimage = QImage(self._mask_rgba.data, w, h, w * 4,
                                    QImage.Format_RGBA8888_Premultiplied)
+        self.update()
+        return bool(selected.any())
+
+    @property
+    def fill_visible(self) -> bool:
+        return self._fill_visible
+
+    def set_fill_visible(self, visible: bool) -> None:
+        self._fill_visible = visible
+        self.update()
+
+    def set_badge(self, text: str | None) -> None:
+        self._badge = text
         self.update()
 
     # --- PUBLICZNE API: NARZĘDZIA ---
@@ -287,18 +344,47 @@ class ImageCanvas(QWidget):
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
 
-        # 2. Zaznaczenie
-        if self._mask_visible and self._mask_qimage is not None:
+        # 2. Zaznaczenie: wypełnienie (w trakcie malowania zawsze - obrys jest wtedy nieaktualny) ...
+        show_fill = self._fill_visible or self._outline_stale
+        if self._mask_visible and show_fill and self._mask_qimage is not None:
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
             painter.drawImage(target, self._mask_qimage, QRectF(self._mask_qimage.rect()))
 
+        # ... i obrys (grubość linii niezależna od zoomu)
+        if self._outline_path is not None and not self._outline_stale:
+            painter.save()
+            painter.translate(self._offset)
+            painter.scale(self._zoom, self._zoom)
+            painter.setBrush(Qt.NoBrush)
+            for color, width in ((self.OUTLINE_DARK, 3), (self.OUTLINE_LIGHT, 1)):
+                pen = QPen(color, width)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                painter.drawPath(self._outline_path)
+            painter.restore()
+
         painter.setPen(QPen(self.BORDER, 1))
+        painter.setBrush(Qt.NoBrush)
         painter.drawRect(target.adjusted(-1, -1, 0, 0))
 
         # 3. Podgląd narzędzia (obrys pędzla, kontur Live-Wire, ...)
         if self.tool is not None:
             painter.setRenderHint(QPainter.Antialiasing, True)
             self.tool.paint(painter, self)
+
+        # 4. Etykieta trybu (np. "Original" przy porównaniu)
+        if self._badge:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            font = painter.font()
+            font.setBold(True)
+            painter.setFont(font)
+            fm = painter.fontMetrics()
+            rect = QRectF(14, 14, fm.horizontalAdvance(self._badge) + 24, fm.height() + 12)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 180))
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(rect, Qt.AlignCenter, self._badge)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

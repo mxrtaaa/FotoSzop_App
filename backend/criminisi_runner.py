@@ -103,4 +103,8 @@ def criminisi_inpaint(image_bgr: np.ndarray, mask: np.ndarray, **kwargs) -> np.n
     runner = CriminisiRunner(image_bgr, mask, **kwargs)
     while runner.step():
         pass
+    if runner.remaining > 0:
+        raise RuntimeError(
+            f"Could not fill {runner.remaining} px - no matching source patch was found."
+        )
     return runner.result_bgr()

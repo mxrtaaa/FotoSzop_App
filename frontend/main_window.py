@@ -13,9 +13,9 @@ if PROJECT_ROOT not in sys.path:
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSlider, QRadioButton, QLineEdit,
-    QComboBox, QFrame, QFileDialog, QMessageBox, QProgressBar
+    QComboBox, QFrame, QFileDialog, QMessageBox, QProgressBar, QCheckBox
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QEvent
 from PySide6.QtGui import QPixmap, QIcon, QKeySequence, QShortcut
 
 from backend.image_manager import ImageManager
@@ -31,6 +31,9 @@ SAVE_FILTERS = {
     "WEBP (*.webp)": ".webp",
     "BMP (*.bmp)": ".bmp",
 }
+
+# Powyżej tylu pikseli zaznaczenia ostrzegamy, że Criminisi może liczyć długo (wartość orientacyjna)
+LARGE_SELECTION_PX = 50_000
 
 DARK_QSS = """
 QMainWindow, QWidget {
@@ -147,6 +150,9 @@ class ObjectRemoverWindow(QMainWindow):
         self._displayed_image = None   # obraz aktualnie pokazany na płótnie (do pomijania zbędnych odświeżeń)
         self._worker = None            # wątek algorytmu rekonstrukcji (gdy działa)
         self._worker_started_at = 0.0
+        self._saved_image = None       # obraz zgodny z plikiem na dysku (do wykrywania niezapisanych zmian)
+        self._comparing = False        # czy trwa podgląd oryginału (przytrzymany \ lub przycisk Compare)
+        self._skip_large_warning = False
 
         # Płótno tworzymy na początku - narzędzia potrzebują do niego referencji
         self.canvas = ImageCanvas()
@@ -225,6 +231,19 @@ class ObjectRemoverWindow(QMainWindow):
         history_row.addWidget(self.btn_redo)
         side_layout.addLayout(history_row)
 
+        compare_row = QHBoxLayout()
+        compare_row.setSpacing(8)
+        self.btn_compare = QPushButton("Compare")
+        self.btn_compare.setToolTip("Hold to show the original image (or hold \\)")
+        self.btn_compare.pressed.connect(lambda: self._set_compare(True))
+        self.btn_compare.released.connect(lambda: self._set_compare(False))
+        self.btn_revert = QPushButton("Revert")
+        self.btn_revert.setToolTip("Revert to the original image (Ctrl+Z undoes it)")
+        self.btn_revert.clicked.connect(self.on_revert_to_original)
+        compare_row.addWidget(self.btn_compare)
+        compare_row.addWidget(self.btn_revert)
+        side_layout.addLayout(compare_row)
+
         side_layout.addWidget(create_separator())
 
         # SELECT
@@ -295,7 +314,7 @@ class ObjectRemoverWindow(QMainWindow):
         side_layout.addWidget(lbl_algo)
 
         self.combo_algo = QComboBox()
-        self.combo_algo.addItems(["Criminisi", "Telea"])
+        self.combo_algo.addItems(["Criminisi"])
         side_layout.addWidget(self.combo_algo)
 
         self.btn_clean = QPushButton("Clean selection")
@@ -316,8 +335,8 @@ class ObjectRemoverWindow(QMainWindow):
 
         # --- STATUS BAR ---
         # Lewa strona: komunikaty tymczasowe; prawa strona: stałe informacje
-        self.lbl_file_info = QLabel("NO IMAGE")
-        self.lbl_selection_info = QLabel("NOTHING SELECTED")
+        self.lbl_file_info = QLabel("No image")
+        self.lbl_selection_info = QLabel("Nothing selected")
         self.lbl_cursor_info = QLabel("")
         self.lbl_zoom_info = QLabel("")
         for lbl in (self.lbl_file_info, self.lbl_selection_info,
@@ -349,26 +368,34 @@ class ObjectRemoverWindow(QMainWindow):
             (QKeySequence.Undo, self.on_undo),
             (QKeySequence("Ctrl+Y"), self.on_redo),
             (QKeySequence("Ctrl+Shift+Z"), self.on_redo),
-            (QKeySequence("B"), lambda: self.rb_brush.setChecked(True)),
-            (QKeySequence("W"), lambda: self.rb_wand.setChecked(True)),
-            (QKeySequence("L"), lambda: self.rb_livewire.setChecked(True)),
+            (QKeySequence("B"), lambda: self._select_tool_by_key("brush")),
+            (QKeySequence("W"), lambda: self._select_tool_by_key("wand")),
+            (QKeySequence("L"), lambda: self._select_tool_by_key("livewire")),
             (QKeySequence("["), lambda: self._nudge_slider(-1)),
             (QKeySequence("]"), lambda: self._nudge_slider(+1)),
+            (QKeySequence("H"), self._toggle_selection_fill),
         ]
-        # Skróty widoku (zoom) działają zawsze; pozostałe są wyłączane, gdy działa algorytm
+        # Skróty widoku działają zawsze; pozostałe są wyłączane, gdy działa algorytm
         view_slots = (self.canvas.fit_to_window, self.canvas.set_actual_size,
-                      self.canvas.zoom_in, self.canvas.zoom_out)
+                      self.canvas.zoom_in, self.canvas.zoom_out, self._toggle_selection_fill)
         self._edit_shortcuts = []
         for seq, slot in bindings:
             sc = QShortcut(seq, self, activated=slot)
             if slot not in view_slots:
                 self._edit_shortcuts.append(sc)
 
+        # Esc zatrzymuje algorytm. Skrót jest aktywny tylko w trakcie jego działania,
+        # więc nie przechwytuje Esc używanego przez Live-Wire do anulowania konturu.
+        self._stop_shortcut = QShortcut(QKeySequence("Esc"), self, activated=self.stop_inpainting)
+        self._stop_shortcut.setEnabled(False)
+
     # --- NARZĘDZIA ---
 
     def set_tool(self, key: str):
         tool = self.tools[key]
         if tool is not self.active_tool:
+            if self.active_tool.is_busy:
+                self.statusBar().showMessage(f"{self.active_tool.name} contour discarded", 4000)
             self.active_tool.cancel()
         self.active_tool = tool
         if not self.tool_buttons[key].isChecked():
@@ -387,6 +414,15 @@ class ObjectRemoverWindow(QMainWindow):
 
         self.lbl_tool_hint.setText(tool.hint)
         self.canvas.set_tool(tool)
+
+    def _select_tool_by_key(self, key: str):
+        """Zmiana narzędzia ze skrótu. Nie porzuca niedokończonego konturu (łatwo o przypadkowy klawisz)."""
+        if self.active_tool.is_busy and self.tools[key] is not self.active_tool:
+            self.statusBar().showMessage(
+                f"Finish the {self.active_tool.name} contour (Enter) or cancel it (Esc) first", 4000
+            )
+            return
+        self.tool_buttons[key].setChecked(True)
 
     def _on_slider_changed(self, value: int):
         self.active_tool.value = value
@@ -409,8 +445,14 @@ class ObjectRemoverWindow(QMainWindow):
         mask = self.image_manager.mask
         if rect is None:
             self.canvas.set_mask(mask)
+            self._update_ui_state()
         else:
+            # W trakcie pociągnięcia pędzla tylko szybka aktualizacja fragmentu warstwy.
+            # Operacje na całej masce (obrys, licznik pikseli) robi stroke_finished().
             self.canvas.update_mask_region(mask, *rect)
+
+    def stroke_finished(self):
+        self.canvas.refresh_outline(self.image_manager.mask)
         self._update_ui_state()
 
     # --- WCZYTYWANIE / ZAPIS ---
@@ -423,6 +465,8 @@ class ObjectRemoverWindow(QMainWindow):
     def load_image_from_path(self, path: str):
         if self.is_busy:   # np. plik upuszczony na płótno w trakcie działania algorytmu
             return
+        if not self._confirm_discard_changes("opening another image"):
+            return
         try:
             self.image_manager.load_image(path)
         except Exception as exc:
@@ -430,16 +474,19 @@ class ObjectRemoverWindow(QMainWindow):
             return
 
         self.active_tool.cancel()
+        self._saved_image = self.image_manager.current_image
         self.current_path = path
         self.last_dir = os.path.dirname(path)
-        self.setWindowTitle(f"FotoSzop - {os.path.basename(path)}")
-        self.lbl_title.setText(os.path.basename(path))
         self.refresh_canvas(reset_view=True)
-        self.statusBar().showMessage(f"Loaded {os.path.basename(path)}", 4000)
+        self.statusBar().showMessage(
+            f"Loaded {os.path.basename(path)}   |   Hold \\ to compare with the original, "
+            "H to show / hide the selection fill", 8000
+        )
 
-    def on_save_image(self):
+    def on_save_image(self) -> bool:
+        """Zwraca True, jeśli obraz został zapisany."""
         if not self.image_manager.has_image:
-            return
+            return False
 
         stem = os.path.splitext(os.path.basename(self.current_path or "image"))[0]
         default_path = os.path.join(self.last_dir, f"{stem}_cleaned.png")
@@ -447,7 +494,7 @@ class ObjectRemoverWindow(QMainWindow):
             self, "Save Result", default_path, ";;".join(SAVE_FILTERS)
         )
         if not path:
-            return
+            return False
         if not os.path.splitext(path)[1]:
             path += SAVE_FILTERS.get(selected_filter, ".png")
 
@@ -455,10 +502,93 @@ class ObjectRemoverWindow(QMainWindow):
             self.image_manager.save_image(path)
         except Exception as exc:
             QMessageBox.critical(self, "Cannot save image", f"Could not save:\n{path}\n\n{exc}")
-            return
+            return False
 
+        self._saved_image = self.image_manager.current_image
         self.last_dir = os.path.dirname(path)
+        self._update_ui_state()
         self.statusBar().showMessage(f"Saved {os.path.basename(path)}", 4000)
+        return True
+
+    # --- NIEZAPISANE ZMIANY ---
+
+    def _has_unsaved_changes(self) -> bool:
+        # current_image nigdy nie jest modyfikowany w miejscu, więc wystarczy porównać referencje
+        # (Undo do stanu z zapisu przywraca tę samą macierz, więc znowu "brak zmian")
+        im = self.image_manager
+        return im.has_image and im.current_image is not self._saved_image
+
+    def _confirm_discard_changes(self, action: str) -> bool:
+        """Pyta o zapis niezapisanych zmian. Zwraca True, jeśli można kontynuować `action`."""
+        if not self._has_unsaved_changes():
+            return True
+        name = os.path.basename(self.current_path or "image")
+        choice = QMessageBox.warning(
+            self, "Unsaved changes",
+            f"Save changes to {name} before {action}?\n\nYour edits will be lost if you don't save them.",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if choice == QMessageBox.Save:
+            return self.on_save_image()
+        return choice == QMessageBox.Discard
+
+    # --- PORÓWNANIE Z ORYGINAŁEM ---
+
+    def on_revert_to_original(self):
+        im = self.image_manager
+        if self.is_busy or not im.is_modified:
+            return
+        self.active_tool.cancel()
+        im.push_history()
+        im.reset_to_original()
+        self.refresh_canvas()
+        self.statusBar().showMessage("Reverted to the original image (Ctrl+Z to undo)", 4000)
+
+    def _set_compare(self, on: bool):
+        """Podgląd oryginału, dopóki przytrzymany jest \\ lub przycisk Compare."""
+        if on == self._comparing:
+            return
+        if not on:
+            self.refresh_canvas()   # refresh_canvas kończy tryb porównania
+            return
+        im = self.image_manager
+        if self.is_busy or not im.is_modified:
+            return
+        self._comparing = True
+        self.canvas.set_tool(None)   # w trakcie podglądu nie da się niczego zmienić
+        self.canvas.set_image(cv2.cvtColor(im.original_image, cv2.COLOR_BGR2RGB))
+        self.canvas.set_mask(None)
+        self.canvas.set_badge("Original")
+        self._displayed_image = None
+
+    def _toggle_selection_fill(self):
+        visible = not self.canvas.fill_visible
+        self.canvas.set_fill_visible(visible)
+        self.statusBar().showMessage(
+            "Selection fill shown" if visible else "Selection fill hidden - only the outline is visible (H)", 3000
+        )
+
+    def keyPressEvent(self, event):
+        # Trafiają tu klawisze nieobsłużone przez płótno i inne kontrolki
+        if event.key() == Qt.Key_Backslash:
+            if not event.isAutoRepeat():
+                self._set_compare(True)
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Backslash:
+            if not event.isAutoRepeat():
+                self._set_compare(False)
+            return
+        super().keyReleaseEvent(event)
+
+    def changeEvent(self, event):
+        # Puszczenie \ poza oknem nie dotrze do aplikacji - kończymy podgląd przy utracie fokusu
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            self._set_compare(False)
+        super().changeEvent(event)
 
     # --- HISTORIA ---
 
@@ -500,13 +630,17 @@ class ObjectRemoverWindow(QMainWindow):
             self.statusBar().showMessage("Nothing selected - select an object first", 4000)
             return
 
-        self.active_tool.cancel()
+        self._set_compare(False)
         method = self.combo_algo.currentText()
         if method.lower().startswith("criminisi"):
+            if not self._confirm_large_selection(int(np.count_nonzero(mask))):
+                return
+            self.active_tool.cancel()
             self.start_criminisi()
             return
 
-        # Telea - szybki, liczony od razu w wątku GUI
+        self.active_tool.cancel()
+        # Inne (szybkie) algorytmy z ImageManager.clean_selection - liczone od razu w wątku GUI
         self.statusBar().showMessage(f"Removing selection ({method})...")
         self.image_manager.push_history()
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -532,6 +666,31 @@ class ObjectRemoverWindow(QMainWindow):
     @property
     def is_busy(self) -> bool:
         return self._worker is not None
+
+    def _confirm_large_selection(self, selected_px: int) -> bool:
+        """Ostrzega, że Criminisi dla dużego zaznaczenia może liczyć kilka minut."""
+        if selected_px <= LARGE_SELECTION_PX or self._skip_large_warning:
+            return True
+        box = QMessageBox(
+            QMessageBox.Warning, "Large selection",
+            f"The selection has {selected_px:,} px.".replace(",", " "),
+            QMessageBox.Ok | QMessageBox.Cancel, self,
+        )
+        box.setInformativeText(
+            "Criminisi may take several minutes for a selection this large.\n"
+            "You can stop it at any time with Stop or Esc."
+        )
+        start_btn = box.button(QMessageBox.Ok)
+        start_btn.setText("Start")
+        box.setDefaultButton(start_btn)
+        dont_ask = QCheckBox("Don't ask again in this session")
+        box.setCheckBox(dont_ask)
+        box.exec()
+        if box.clickedButton() != start_btn:
+            return False
+        if dont_ask.isChecked():
+            self._skip_large_warning = True
+        return True
 
     def start_criminisi(self):
         # Import leniwy - prototyp algorytmu ładowany dopiero przy pierwszym użyciu
@@ -599,18 +758,33 @@ class ObjectRemoverWindow(QMainWindow):
     def _set_busy(self, busy: bool):
         """Blokuje edycję na czas działania algorytmu (zoom i przesuwanie widoku działają dalej)."""
         for w in (self.btn_load, self.btn_save, self.btn_undo, self.btn_redo, self.btn_clear,
+                  self.btn_compare, self.btn_revert,
                   self.combo_algo, self.slider, *self.tool_buttons.values()):
             w.setEnabled(not busy)
         for sc in self._edit_shortcuts:
             sc.setEnabled(not busy)
+        self._stop_shortcut.setEnabled(busy)
 
         self.btn_clean.setText("Stop" if busy else "Clean selection")
+        self.btn_clean.setToolTip("Stop (Esc)" if busy else "")
         self.btn_clean.setEnabled(True)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(busy)
         self.canvas.set_tool(None if busy else self.active_tool)
 
     def closeEvent(self, event):
+        if self.is_busy:
+            answer = QMessageBox.question(
+                self, "Object removal in progress",
+                "Criminisi is still running. Stop it and quit?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
+        if not self._confirm_discard_changes("closing"):
+            event.ignore()
+            return
         if self._worker is not None:
             self._worker.requestInterruption()
             self._worker.wait(5000)
@@ -620,6 +794,11 @@ class ObjectRemoverWindow(QMainWindow):
 
     def refresh_canvas(self, reset_view: bool = False):
         """Przerysowuje płótno na podstawie stanu ImageManager (obraz + warstwa maski)."""
+        if self._comparing:   # każde odświeżenie kończy podgląd oryginału
+            self._comparing = False
+            self.canvas.set_badge(None)
+            self.canvas.set_tool(None if self.is_busy else self.active_tool)
+            self._displayed_image = None
         image = self.image_manager.current_image
         # Obraz przeliczamy tylko, gdy faktycznie się zmienił (np. Undo samej maski go nie zmienia)
         if reset_view or image is not self._displayed_image:
@@ -632,6 +811,7 @@ class ObjectRemoverWindow(QMainWindow):
         has_image = self.image_manager.has_image
         mask = self.image_manager.mask
         selected_px = int(np.count_nonzero(mask)) if has_image and mask is not None else 0
+        self._update_title()
 
         if self.is_busy:
             return   # stanem przycisków w trakcie pracy algorytmu zarządza _set_busy()
@@ -641,18 +821,31 @@ class ObjectRemoverWindow(QMainWindow):
         self.btn_redo.setEnabled(self.image_manager.can_redo)
         self.btn_clear.setEnabled(selected_px > 0)
         self.btn_clean.setEnabled(selected_px > 0)
+        self.btn_compare.setEnabled(self.image_manager.is_modified)
+        self.btn_revert.setEnabled(self.image_manager.is_modified)
 
         if has_image:
             h, w = self.image_manager.shape
             self.lbl_file_info.setText(f"{w} × {h} px")
             self.lbl_selection_info.setText(
-                f"SELECTED: {selected_px:,} px".replace(",", " ") if selected_px else "NOTHING SELECTED"
+                f"Selected: {selected_px:,} px".replace(",", " ") if selected_px else "Nothing selected"
             )
         else:
-            self.lbl_file_info.setText("NO IMAGE")
-            self.lbl_selection_info.setText("NOTHING SELECTED")
+            self.lbl_file_info.setText("No image")
+            self.lbl_selection_info.setText("Nothing selected")
             self.lbl_zoom_info.setText("")
             self.lbl_cursor_info.setText("")
+
+    def _update_title(self):
+        if not self.image_manager.has_image:
+            self.setWindowTitle("FotoSzop")
+            self.lbl_title.setText("")
+            return
+        name = os.path.basename(self.current_path or "image")
+        unsaved = self._has_unsaved_changes()
+        self.setWindowTitle(f"FotoSzop - {name}[*]")   # [*] -> gwiazdka, gdy windowModified
+        self.setWindowModified(unsaved)
+        self.lbl_title.setText(f"{name}   •   unsaved changes" if unsaved else name)
 
     def _update_zoom_label(self, zoom: float):
         self.lbl_zoom_info.setText(f"{zoom * 100:.0f}%")
