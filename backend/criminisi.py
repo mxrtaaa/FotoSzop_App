@@ -2,7 +2,7 @@ from __future__ import annotations
 import numpy as np
 import cv2
 from numpy.lib.stride_tricks import sliding_window_view
-from sobel import sobel_xy, to_gray
+from .sobel import sobel_xy, to_gray
 
 _K3 = np.ones((3, 3), dtype=np.uint8)
 
@@ -207,7 +207,10 @@ class CriminisiInpainting:
         i = 0
         while self.n_unknown > 0:
             if not self.step():
-                break
+                raise RuntimeError(
+                    f"Nie udało się wypełnić {self.n_unknown} pikseli. "
+                    "Brak dostępnej łatki źródłowej."
+                )
             if verbose and i % 50 == 0:
                 print(f"Krok {i}: pozostało {self.n_unknown} nieznanych pikseli", flush=True)
             i += 1
@@ -246,5 +249,13 @@ def inpaint(image, mask, patch_size: int = 9, scale_factor: float = 1.0,
                                        search_radius).run(verbose)
 
     if scale_factor < 1.0:
-        return cv2.resize(result_small, (w_orig, h_orig), interpolation=cv2.INTER_LINEAR)
+        upscaled = cv2.resize(
+            result_small,
+            (w_orig, h_orig),
+            interpolation=cv2.INTER_LINEAR
+        )
+
+        result = image.copy()
+        result[mask] = upscaled[mask]
+        return result
     return result_small
