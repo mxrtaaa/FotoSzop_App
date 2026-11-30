@@ -24,10 +24,10 @@ import time
 import cv2
 import numpy as np
 
-from livewire import LiveWireTool
+from backend.live_wire import LiveWireTool
 
 # --- ustawienia ------------------------------------------------------------
-INPAINT_MODULE = "criminisi"  # nazwa pliku z kodem Criminisiego, bez .py
+INPAINT_MODULE = "backend.criminisi"  # nazwa pliku z kodem Criminisiego, bez .py
 DEFAULT_IMAGE = "malina.jpg"  # szukany obok skryptu
 PATCH_SIZE = 9
 GROW = 3                      # poszerzenie maski [px] - usuwa obwodke przy krawedzi obiektu

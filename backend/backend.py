@@ -1,5 +1,5 @@
 import numpy as np
-from criminisi import inpaint
+from .criminisi import inpaint
 
 
 def remove_object(
